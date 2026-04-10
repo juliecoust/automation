@@ -322,7 +322,8 @@ function Invoke-OctOSSession {
         [string]$Arguments,
         [object[]]$Steps,
         [int]$SessionTimeoutSec,
-        [int]$DelayBetweenCommandsSec
+        [int]$DelayBetweenCommandsSec,
+        [int]$DataWaitTimeoutSec = 15
     )
 
     $result = [PSCustomObject]@{
@@ -359,6 +360,36 @@ function Invoke-OctOSSession {
         # Send Enter to clear any startup prompt.
         $session.WriteLine("")
         Write-Log "  -> Sent: [Enter]"
+
+        # ---- Check for data lines; reboot if UVP6 is not sending data ----
+        Write-Log "  .. Waiting ${DataWaitTimeoutSec}s for data lines (LPM_DATA/BLACK_DATA)..."
+        $hasData = Wait-ForMarker -Session $session -MarkerRegex '(LPM_DATA|BLACK_DATA),' -TimeoutSec $DataWaitTimeoutSec
+        if (-not $hasData) {
+            Write-Log "  <- No data lines received. Sending reboot to wake UVP6..." "WARN"
+            $session.WriteLine("reboot")
+            Write-Log "  -> Sent: reboot"
+            Write-Log "  .. Waiting for `$startack;..."
+            $ok = Wait-ForMarker -Session $session -MarkerRegex '\$startack;' -TimeoutSec 180
+            if (-not $ok) {
+                $msg = "Timeout waiting for `$startack; after pre-reboot."
+                $result.Errors.Add($msg)
+                Write-Log $msg "ERROR"
+                return $result
+            }
+            Write-Log "  <- Received `$startack;"
+
+            Write-Log "  .. Waiting for data lines after reboot..."
+            $hasData2 = Wait-ForMarker -Session $session -MarkerRegex '(LPM_DATA|BLACK_DATA),' -TimeoutSec 60
+            if (-not $hasData2) {
+                $msg = "UVP6 still not sending data after reboot."
+                $result.Errors.Add($msg)
+                Write-Log $msg "ERROR"
+                return $result
+            }
+            Write-Log "  <- Data lines confirmed after reboot."
+        } else {
+            Write-Log "  <- Data lines detected, UVP6 is active."
+        }
 
         $firstStopSentAt = $null
 
@@ -455,6 +486,7 @@ $BAUDRATE = $cfg["BAUDRATE"]
 $WAIT_SECS = if ($cfg["WAIT_BETWEEN_COMMANDS"]) { [int]$cfg["WAIT_BETWEEN_COMMANDS"] } else { 3 }
 $SDLIST_TMO = if ($cfg["SDLIST_TIMEOUT"]) { [int]$cfg["SDLIST_TIMEOUT"] } else { 600 }
 $SDDUMP_TMO = if ($cfg["SDDUMP_TIMEOUT"]) { [int]$cfg["SDDUMP_TIMEOUT"] } else { 3600 }
+$DATA_WAIT = if ($cfg["DATA_WAIT_TIMEOUT"]) { [int]$cfg["DATA_WAIT_TIMEOUT"] } else { 15 }
 $TEST_TREE_FILE = $cfg["TEST_TREE_FILE"]
 
 $octosExe = Join-Path $OCTOS_DIR "bin\OctOS.exe"
@@ -500,7 +532,8 @@ $run = Invoke-OctOSSession `
     -Arguments $octosArgs `
     -Steps $steps `
     -SessionTimeoutSec $sessionTimeout `
-    -DelayBetweenCommandsSec $WAIT_SECS
+    -DelayBetweenCommandsSec $WAIT_SECS `
+    -DataWaitTimeoutSec $DATA_WAIT
 
 if ($run.Success) {
     Write-Log "All steps completed successfully."
