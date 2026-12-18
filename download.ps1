@@ -130,6 +130,17 @@ try {
     }
 
     if ($budgetReached) {
+        if (-not $result.RebootOk) {
+            Write-Log "Reboot after the budget stop was not confirmed - trying a standalone reboot session..." "WARN"
+            $rbLog = if ($OCTOS_LOG_EN) { Join-Path $logDir ("octos_output_download_reboot_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".log") } else { $null }
+            if (-not (Invoke-StandaloneReboot -OctOSExe $octosExe -WorkDir $OCTOS_DIR -Arguments $octosArgs -OutputLogPath $rbLog -WaitSecs $WAIT_SECS)) {
+                Write-Log "UVP6 reboot could NOT be confirmed - the instrument may be stopped. Manual check required." "ERROR"
+                Write-Log "================================================================="
+                Write-Log "  UVP6 DOWNLOAD - End (ERROR)"
+                Write-Log "================================================================="
+                exit 1
+            }
+        }
         Write-Log "Download time budget (${MAX_DOWNLOAD_MINUTES} min) reached - stopped cleanly, UVP6 rebooted. Progress saved; will continue next run."
         Write-Log "================================================================="
         Write-Log "  UVP6 DOWNLOAD - End (BUDGET)"

@@ -588,8 +588,10 @@ function Close-OctOSSession {
 #   then either reboot+quit (-RebootAfter) or quit leaving the UVP6 stopped.
 # On any failure the session's safety reboot is attempted before returning.
 #
-# Returns [pscustomobject] @{ Success; SafetyRebootOk; Error }
+# Returns [pscustomobject] @{ Success; BudgetReached; RebootOk; SafetyRebootOk; Error }
 #   Success        : $true when every step completed
+#   BudgetReached  : $true when the time budget cut the session short
+#   RebootOk       : with -RebootAfter, whether the final reboot was confirmed
 #   SafetyRebootOk : on failure, whether the safety reboot was confirmed
 #   Error          : failure message ($null on success)
 #
@@ -652,6 +654,12 @@ function Invoke-OctOSDownloadAttempt {
     )
 
     $session = $null
+    # True while the last sdlist/sddump sent never printed its EXIT marker:
+    # OctOS is then still busy with that command and ignores console input
+    # (a "reboot" or "quit" typed into it is never acted on).
+    $commandInFlight = $false
+    # Separate OctOS output log for a fresh-session reboot.
+    $rebootLogPath = if ($OutputLogPath) { $OutputLogPath -replace '\.log$', '_reboot.log' } else { $null }
     try {
         if ($OutputLogPath) { Write-Log "OctOS output log: $OutputLogPath" }
 
@@ -706,8 +714,10 @@ function Invoke-OctOSDownloadAttempt {
                 # top of the loop ends it if we have run out of time.
                 Write-Log "  <- sdlist produced no [SDLIST] EXIT within ${sdlistWait}s - retrying." "WARN"
                 $sdlistFailedTransfers++
+                $commandInFlight = $true
                 continue
             }
+            $commandInFlight = $false
             $sdlistOut = $session.GetOutputFrom($mark)
             $sdlistFailedTransfers += (Count-TransferFailures $sdlistOut)
             # [SDLIST]: EXIT appears on both success AND error - check the error case explicitly.
@@ -765,8 +775,10 @@ function Invoke-OctOSDownloadAttempt {
                     # budget check at the top of the loop ends it if out of time.
                     Write-Log "  <- sddump produced no [SDDUMP] EXIT within ${sddumpWait}s - retrying (partial progress kept)." "WARN"
                     $sddumpFailedTransfers++
+                    $commandInFlight = $true
                     continue
                 }
+                $commandInFlight = $false
                 $sddumpOut = $session.GetOutputFrom($mark)
                 $sddumpFailedTransfers += (Count-TransferFailures $sddumpOut)
                 if ($sddumpOut -match 'Command sddump returned an error') {
@@ -796,32 +808,58 @@ function Invoke-OctOSDownloadAttempt {
             if ($sddumpOk -and $OnStep) { & $OnStep 'sddump' 'ok' }
         }
 
+        $rebootOk = $false
         if ($RebootAfter) {
             # reboot - resume UVP6 acquisition.
-            Start-Sleep -Seconds $WaitSecs
-            $mark = $session.GetOutputLength()
-            $session.WriteLine("reboot")
-            Write-Log "  -> Sent: reboot"
-            Write-Log "  .. Waiting for reboot confirmation..."
-            $ok = Wait-ForMarker -Session $session -MarkerRegex '(\$startack;|HW_CONF,)' -TimeoutSec 180 -FromOffset $mark
-            if (-not $ok) { throw "Timeout waiting for reboot confirmation." }
-            Write-Log "  <- UVP6 rebooted and resuming acquisition."
+            if ($commandInFlight) {
+                # The time budget cut the last sdlist/sddump short: OctOS is
+                # still busy with it, so a "reboot" typed into this session is
+                # never sent (seen on OBSEA 2026-12-18: no confirmation, then
+                # whole extra download sessions). Close this OctOS and reboot
+                # from a fresh session instead.
+                Write-Log "  OctOS still busy with the interrupted command - closing it and rebooting from a fresh session..."
+                Close-OctOSSession -Session $session
+                $session = $null
+                $rebootOk = Invoke-StandaloneReboot -OctOSExe $OctOSExe -WorkDir $WorkDir -Arguments $Arguments -OutputLogPath $rebootLogPath -WaitSecs $WaitSecs
+                if (-not $rebootOk) { Write-Log "  <- Fresh-session reboot NOT confirmed." "WARN" }
+            } else {
+                Start-Sleep -Seconds $WaitSecs
+                $mark = $session.GetOutputLength()
+                $session.WriteLine("reboot")
+                Write-Log "  -> Sent: reboot"
+                Write-Log "  .. Waiting for reboot confirmation..."
+                $ok = Wait-ForMarker -Session $session -MarkerRegex '(\$startack;|HW_CONF,)' -TimeoutSec 180 -FromOffset $mark
+                if (-not $ok) { throw "Timeout waiting for reboot confirmation." }
+                Write-Log "  <- UVP6 rebooted and resuming acquisition."
+                $rebootOk = $true
+            }
         }
 
-        Start-Sleep -Seconds $WaitSecs
-        $session.WriteLine("quit")
-        if ($RebootAfter) { Write-Log "  -> Sent: quit" }
-        else              { Write-Log "  -> Sent: quit (UVP6 stays stopped)" }
-        $session.WaitForExit(30000) | Out-Null
+        # A busy OctOS ignores "quit" too: skip it, the session is killed below.
+        if ($session -and -not $commandInFlight) {
+            Start-Sleep -Seconds $WaitSecs
+            $session.WriteLine("quit")
+            if ($RebootAfter) { Write-Log "  -> Sent: quit" }
+            else              { Write-Log "  -> Sent: quit (UVP6 stays stopped)" }
+            $session.WaitForExit(30000) | Out-Null
+        }
 
-        return [pscustomobject]@{ Success = ($sdlistOk -and $sddumpOk); BudgetReached = $budgetReached; SafetyRebootOk = $false; Error = $null }
+        return [pscustomobject]@{ Success = ($sdlistOk -and $sddumpOk); BudgetReached = $budgetReached; RebootOk = $rebootOk; SafetyRebootOk = $false; Error = $null }
     }
     catch {
         $errMsg = "$_"
         Write-Log "$FailureLabel FAILED: $errMsg" "ERROR"
         if ($OnStep) { & $OnStep 'attempt' 'error' $errMsg }
-        $rebootOk = Send-SafetyReboot -Session $session
-        return [pscustomobject]@{ Success = $false; BudgetReached = $false; SafetyRebootOk = $rebootOk; Error = $errMsg }
+        if ($commandInFlight -and $session) {
+            # Same as above: a busy OctOS would swallow the safety stop/reboot.
+            Write-Log "  OctOS still busy with the interrupted command - closing it and rebooting from a fresh session..."
+            Close-OctOSSession -Session $session
+            $session = $null
+            $rebootOk = Invoke-StandaloneReboot -OctOSExe $OctOSExe -WorkDir $WorkDir -Arguments $Arguments -OutputLogPath $rebootLogPath -WaitSecs $WaitSecs
+        } else {
+            $rebootOk = Send-SafetyReboot -Session $session
+        }
+        return [pscustomobject]@{ Success = $false; BudgetReached = $false; RebootOk = $false; SafetyRebootOk = $rebootOk; Error = $errMsg }
     }
     finally {
         Close-OctOSSession -Session $session
